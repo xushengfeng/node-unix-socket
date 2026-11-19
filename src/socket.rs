@@ -77,8 +77,13 @@ impl USocketWrap {
             let mut iov = [IoSliceMut::new(buf)];
             let mut cmsg_buf = nix::cmsg_space!([RawFd; 64]);
 
-            let msg = recvmsg::<UnixAddr>(raw_fd, &mut iov, Some(&mut cmsg_buf), MsgFlags::empty())
-                .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+            let msg = recvmsg::<UnixAddr>(
+                raw_fd,
+                &mut iov,
+                Some(&mut cmsg_buf),
+                MsgFlags::MSG_CMSG_CLOEXEC,
+            )
+            .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
 
             let mut fds = Vec::new();
             for cmsg in msg.cmsgs() {
@@ -142,11 +147,13 @@ impl USocketWrap {
                         let mut iov = [IoSliceMut::new(&mut buf)];
                         let mut cmsg_buf = nix::cmsg_space!([RawFd; 64]);
 
+                        // MSG_CMSG_CLOEXEC：收到的 fd 内核直接打上 close-on-exec，
+                        // 否则 exec 出去的子进程会继承一堆别人给的 fd（显存/shm 被钉住）
                         let read_result = recvmsg::<UnixAddr>(
                             fd,
                             &mut iov,
                             Some(&mut cmsg_buf),
-                            MsgFlags::empty(),
+                            MsgFlags::MSG_CMSG_CLOEXEC,
                         );
 
                         match read_result {

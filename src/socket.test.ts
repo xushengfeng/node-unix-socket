@@ -275,6 +275,43 @@ describe("Unix Socket Module", () => {
 			server.close();
 		});
 
+		it("should set O_CLOEXEC on received fds", async () => {
+			const socketPath = path.join(testSocketDir, "transfer-cloexec");
+			cleanup(socketPath);
+
+			const server = new UServer();
+			server.listen(socketPath);
+
+			const serverSocketPromise = waitForConnection(server);
+			const client = new USocket(socketPath);
+			const serverSocket = await serverSocketPromise;
+
+			const payloadPath = path.join(testSocketDir, "cloexec-payload");
+			fs.writeFileSync(payloadPath, "cloexec");
+			const sendFd = fs.openSync(payloadPath, "r");
+
+			const fdsPromise = new Promise<number[]>((resolve) => {
+				serverSocket.on("data", (_data, fds) => resolve(fds));
+			});
+			client.write({ data: Buffer.from("fd"), fds: [sendFd] });
+			fs.closeSync(sendFd);
+
+			const fds = await Promise.race([fdsPromise, wait(1000).then(() => [])]);
+			expect(fds).toHaveLength(1);
+
+			// O_CLOEXEC（0o2000000）必须由内核在接收时打上，
+			// 否则被 exec 的子进程会继承这个 fd
+			const fdinfo = fs.readFileSync(`/proc/self/fdinfo/${fds[0]}`, "utf8");
+			const flagsLine = fdinfo.match(/^flags:\s*(\w+)/m);
+			const flags = flagsLine ? Number.parseInt(flagsLine[1], 8) : 0;
+			expect(flags & 0o2000000).not.toBe(0);
+
+			fs.closeSync(fds[0]);
+			client.destroy();
+			serverSocket.destroy();
+			server.close();
+		});
+
 		it("should send multiple messages from client to server", async () => {
 			const socketPath = path.join(testSocketDir, "transfer-multi-client");
 			cleanup(socketPath);
