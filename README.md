@@ -5,6 +5,7 @@
 ## 特性
 
 - 🚀 **高性能** - 使用 Rust 实现，基于 poll 事件循环
+- ⏳ **非阻塞写** - 内核缓冲写满时不会阻塞事件循环，剩余数据留在 stream 缓冲，可写后自动继续
 - 📁 **文件描述符传递** - 支持通过 Unix socket 传递文件描述符 (SCM_RIGHTS)
 - 🔍 **对方pid获取** - 读取连接对方的 pid，在确认身份时非常有用
 - 📡 **事件驱动** - 基于 `data` 事件接收数据
@@ -93,6 +94,17 @@ server.on("connection", (socket) => {
 const fd = fs.openSync("/tmp/file.txt", "r");
 client.write({ data: Buffer.from("fd"), fds: [fd] });
 fs.closeSync(fd);
+```
+
+### 写入与背压
+
+底层 socket 是非阻塞的。写入超过内核缓冲的数据时 `write()` 会立即返回，剩余数据由 stream 缓存，可写后自动继续，不会阻塞事件循环。需要知道何时写完时使用写入回调：
+
+```typescript
+client.write(bigBuffer, (err) => {
+    if (err) console.error(err);
+    else console.log("written");
+});
 ```
 
 ## 构建

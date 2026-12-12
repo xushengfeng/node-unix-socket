@@ -37,6 +37,7 @@ interface NativeUSocketWrap {
 	connect(path: string): number;
 	get_pid(): number;
 	adopt(fd: number): void;
+	/** 返回写入字节数；-1 表示 EAGAIN，等 drain 事件后再继续。 */
 	write(data?: Buffer, fds?: number[]): number | Error;
 	read(size: number): { data: Buffer | null; fds: number[] };
 	resume(): void;
@@ -67,6 +68,13 @@ export interface USocketWriteChunk {
 	fds?: number[];
 }
 
+interface PendingWrite {
+	data?: Buffer;
+	fds?: number[];
+	onWritten?: () => void;
+	callback: (err?: Error | null) => void;
+}
+
 // USocket 事件类型
 export interface USocketEvents {
 	data: (data: Buffer, fds: number[]) => void;
@@ -93,7 +101,8 @@ export class USocket extends Duplex {
 	private _wrap: any = null;
 	private _shutdownCalled: boolean = false;
 	private _endReceived: boolean = false;
-	private _drain: (() => void) | null = null;
+	private _pendingWrite: PendingWrite | null = null;
+	private _flushScheduled: boolean = false;
 	private _fds: number[] = [];
 
 	constructor(opts?: USocketOptions | string) {
@@ -162,7 +171,8 @@ export class USocket extends Duplex {
 		this._wrap = native.USocketWrap() as NativeUSocketWrap;
 		this._shutdownCalled = false;
 		this._endReceived = false;
-		this._drain = null;
+		this._pendingWrite = null;
+		this._flushScheduled = false;
 		this._fds = [];
 
 		// 设置回调 - 使用包装函数以便重新设置
@@ -238,12 +248,13 @@ export class USocket extends Duplex {
 		}
 
 		if (event === "drain") {
-			const d = this._drain;
-			this._drain = null;
-			if (d) d();
+			this._flushWrite();
 		}
 
 		if (event === "end") {
+			this._failPendingWrite(
+				new Error("USocket closed before write completed"),
+			);
 			// 连接关闭
 			if (!this._endReceived) {
 				this._endReceived = true;
@@ -256,6 +267,7 @@ export class USocket extends Duplex {
 		}
 
 		if (event === "error") {
+			this._failPendingWrite(data);
 			this.emit("error", data);
 		}
 	}
@@ -270,7 +282,7 @@ export class USocket extends Duplex {
 	_write(
 		chunk: Buffer | { callback?: () => void; data: Buffer; fds?: number[] },
 		encoding: string | null,
-		callback: (err?: Error) => void,
+		callback: (err?: Error | null) => void,
 	): void {
 		if (!this._wrap) {
 			callback(new Error("USocket not connected"));
@@ -306,25 +318,76 @@ export class USocket extends Duplex {
 			return;
 		}
 
-		const r = native.USocketWrap_write(this._wrap, data, fds);
-		if (r instanceof Error) {
-			callback(r);
+		this._pendingWrite = { data, fds, onWritten: cb, callback };
+		this._flushWrite();
+	}
+
+	// 尽可能写出待写数据；遇到 EAGAIN 时保留剩余部分，等 native 的 drain 事件继续。
+	private _flushWrite(): void {
+		const pending = this._pendingWrite;
+		if (!pending || !this._wrap) {
 			return;
 		}
 
-		if (!data || r === data.length) {
-			if (cb) cb();
-			callback();
-			return;
+		// 每轮最多写 1MB，且单次 sendmsg 不超过 256KB：
+		// 对端读得很快时内核可能一次写走很多数据，限制后事件循环才有机会喘气
+		const MAX_CHUNK = 256 * 1024;
+		let budget = 1024 * 1024;
+		while (budget > 0) {
+			const chunk =
+				pending.data && pending.data.length > MAX_CHUNK
+					? pending.data.subarray(0, MAX_CHUNK)
+					: pending.data;
+			const r = native.USocketWrap_write(
+				this._wrap,
+				chunk,
+				pending.fds,
+			);
+			if (r instanceof Error) {
+				this._pendingWrite = null;
+				pending.callback(r);
+				return;
+			}
+
+			if (r < 0) {
+				// EAGAIN：native 已标记写积压，可写时会发 drain
+				return;
+			}
+
+			if (r === 0 && pending.data && pending.data.length > 0) {
+				// 防御：非阻塞 sendmsg 对非空负载不会返回 0，避免死循环
+				return;
+			}
+
+			if (!pending.data || r >= pending.data.length) {
+				this._pendingWrite = null;
+				if (pending.onWritten) pending.onWritten();
+				pending.callback();
+				return;
+			}
+
+			// 部分写入：SCM_RIGHTS 随第一条消息已送达，重试不能再带 fd
+			pending.data = pending.data.subarray(r);
+			pending.fds = undefined;
+			budget -= r;
 		}
 
-		// 部分写入，等待 drain
-		this._drain = this._write.bind(
-			this,
-			{ data: data.subarray(r), callback: cb ?? (() => {}), fds: fds },
-			encoding,
-			callback,
-		);
+		if (!this._flushScheduled) {
+			this._flushScheduled = true;
+			setImmediate(() => {
+				this._flushScheduled = false;
+				this._flushWrite();
+			});
+		}
+	}
+
+	private _failPendingWrite(err: Error): void {
+		const pending = this._pendingWrite;
+		if (!pending) {
+			return;
+		}
+		this._pendingWrite = null;
+		pending.callback(err);
 	}
 
 	read(size?: number, fdSize?: number | null): any {
@@ -365,15 +428,27 @@ export class USocket extends Duplex {
 		super.end(data as any, encoding as any, callback as any);
 		if (this._wrap) {
 			this._shutdownCalled = true;
-			native.USocketWrap_shutdown(this._wrap);
-			this.read(0);
-			this._maybeClose();
+			const wrap = this._wrap;
+			const shutdown = () => {
+				// wrap 可能在等待期间已被销毁
+				if (this._wrap !== wrap) return;
+				native.USocketWrap_shutdown(wrap);
+				this.read(0);
+				this._maybeClose();
+			};
+			// 还有缓存的写时要等写完再 shutdown，否则用户态待写数据会丢
+			if (this.writableFinished) {
+				shutdown();
+			} else {
+				this.once("finish", shutdown);
+			}
 		}
 		return this;
 	}
 
 	destroy(): this {
 		if (!this._wrap) return this;
+		this._failPendingWrite(new Error("USocket destroyed before write completed"));
 		native.USocketWrap_close(this._wrap);
 		this._wrap = null;
 		return this;

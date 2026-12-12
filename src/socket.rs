@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
+use nix::errno::Errno;
 use nix::sys::socket::{ControlMessage, ControlMessageOwned, MsgFlags, UnixAddr, recvmsg, sendmsg};
 
 // USocketWrap - 客户端 socket 包装器
@@ -15,6 +16,10 @@ pub struct USocketWrap {
     stream: RefCell<Option<UnixStream>>,
     fd: RefCell<Option<RawFd>>,
     paused: Arc<AtomicBool>,
+    // 写遇到 EAGAIN 后置位，poll 线程据此监听 POLLOUT 并补发 drain
+    write_blocked: Arc<AtomicBool>,
+    // 唤醒 pipe：JS 线程写 EAGAIN 时戳一下，让 poll 线程立刻开始监听 POLLOUT
+    wake_pipe: RefCell<Option<(RawFd, RawFd)>>,
     callback: Arc<Mutex<Option<Root<JsFunction>>>>,
     thread_handle: RefCell<Option<thread::JoinHandle<()>>>,
     stop_flag: Arc<AtomicBool>,
@@ -28,6 +33,8 @@ impl USocketWrap {
             stream: RefCell::new(None),
             fd: RefCell::new(None),
             paused: Arc::new(AtomicBool::new(true)),
+            write_blocked: Arc::new(AtomicBool::new(false)),
+            wake_pipe: RefCell::new(None),
             callback: Arc::new(Mutex::new(None)),
             thread_handle: RefCell::new(None),
             stop_flag: Arc::new(AtomicBool::new(false)),
@@ -36,6 +43,7 @@ impl USocketWrap {
 
     pub fn connect(&self, path: &str) -> Result<RawFd, io::Error> {
         let stream = UnixStream::connect(path)?;
+        stream.set_nonblocking(true)?;
         let fd = stream.as_raw_fd();
         *self.fd.borrow_mut() = Some(fd);
         *self.stream.borrow_mut() = Some(stream);
@@ -44,27 +52,36 @@ impl USocketWrap {
 
     pub fn adopt(&self, fd: RawFd) -> Result<(), io::Error> {
         let stream = unsafe { UnixStream::from_raw_fd(fd) };
+        stream.set_nonblocking(true)?;
         *self.fd.borrow_mut() = Some(fd);
         *self.stream.borrow_mut() = Some(stream);
         Ok(())
     }
 
-    pub fn write(&self, data: Option<&[u8]>, fds: Option<&[RawFd]>) -> Result<usize, io::Error> {
+    // 返回写入字节数；遇到 EAGAIN 返回 -1，由 JS 保留剩余数据等待 drain 事件。
+    pub fn write(&self, data: Option<&[u8]>, fds: Option<&[RawFd]>) -> Result<isize, io::Error> {
         let stream = self.stream.borrow();
         if let Some(stream) = stream.as_ref() {
             let raw_fd = stream.as_raw_fd();
             let data_buf = data.unwrap_or(&[]);
             let iov = [IoSlice::new(data_buf)];
 
-            let written = if let Some(fds) = fds {
+            let result = if let Some(fds) = fds {
                 let cmsg = ControlMessage::ScmRights(fds);
-                sendmsg::<UnixAddr>(raw_fd, &iov, &[cmsg], MsgFlags::empty(), None)
-                    .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?
+                sendmsg::<UnixAddr>(raw_fd, &iov, &[cmsg], MsgFlags::MSG_DONTWAIT, None)
             } else {
-                sendmsg::<UnixAddr>(raw_fd, &iov, &[], MsgFlags::empty(), None)
-                    .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?
+                sendmsg::<UnixAddr>(raw_fd, &iov, &[], MsgFlags::MSG_DONTWAIT, None)
             };
-            Ok(written)
+
+            match result {
+                Ok(written) => Ok(written as isize),
+                Err(Errno::EAGAIN) => {
+                    self.write_blocked.store(true, Ordering::Release);
+                    self.wake_poll_thread();
+                    Ok(-1)
+                }
+                Err(e) => Err(io::Error::from(e)),
+            }
         } else {
             Err(io::Error::new(io::ErrorKind::NotConnected, "Not connected"))
         }
@@ -83,7 +100,7 @@ impl USocketWrap {
                 Some(&mut cmsg_buf),
                 MsgFlags::MSG_CMSG_CLOEXEC,
             )
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+            .map_err(io::Error::from)?;
 
             let mut fds = Vec::new();
             for cmsg in msg.cmsgs() {
@@ -94,6 +111,16 @@ impl USocketWrap {
             Ok((msg.bytes, fds))
         } else {
             Err(io::Error::new(io::ErrorKind::NotConnected, "Not connected"))
+        }
+    }
+
+    // 唤醒 poll 线程，使其立刻把 POLLOUT 加进 pollfd
+    fn wake_poll_thread(&self) {
+        if let Some((_, write_fd)) = *self.wake_pipe.borrow() {
+            let byte = 1u8;
+            unsafe {
+                libc::write(write_fd, &byte as *const u8 as *const libc::c_void, 1);
+            }
         }
     }
 
@@ -111,6 +138,7 @@ impl USocketWrap {
 
     pub fn start_polling(&self, channel: Channel) {
         let paused = self.paused.clone();
+        let write_blocked = self.write_blocked.clone();
         let callback = self.callback.clone();
         let stop = self.stop_flag.clone();
         let fd = *self.fd.borrow();
@@ -121,120 +149,114 @@ impl USocketWrap {
 
         let fd = fd.unwrap();
 
+        // 创建唤醒 pipe（读写端均非阻塞），用于 EAGAIN 时立刻叫醒 poll 线程
+        if self.wake_pipe.borrow().is_none() {
+            *self.wake_pipe.borrow_mut() = make_wake_pipe();
+        }
+        let wake_read = self.wake_pipe.borrow().map(|(read_fd, _)| read_fd);
+
         let handle = thread::spawn(move || {
             loop {
                 if stop.load(Ordering::Relaxed) {
                     break;
                 }
 
-                if paused.load(Ordering::Relaxed) {
+                // 读由 resume/pause 控制；写积压时即使暂停读也要监听 POLLOUT
+                let wants_read = !paused.load(Ordering::Relaxed);
+                let wants_write = write_blocked.load(Ordering::Acquire);
+
+                let mut events: libc::c_short = 0;
+                if wants_read {
+                    events |= libc::POLLIN;
+                }
+                if wants_write {
+                    events |= libc::POLLOUT;
+                }
+
+                if events == 0 {
                     thread::sleep(std::time::Duration::from_millis(10));
                     continue;
                 }
 
-                let mut pfd = libc::pollfd {
-                    fd,
-                    events: libc::POLLIN,
-                    revents: 0,
-                };
+                let mut pfds = [
+                    libc::pollfd {
+                        fd,
+                        events,
+                        revents: 0,
+                    },
+                    libc::pollfd {
+                        fd: wake_read.unwrap_or(-1),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                ];
+                let nfds: libc::nfds_t = if wake_read.is_some() { 2 } else { 1 };
 
-                let ret = unsafe { libc::poll(&mut pfd, 1, 100) };
+                let ret = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, 100) };
+                if ret <= 0 {
+                    continue;
+                }
 
-                if ret > 0 {
-                    if pfd.revents & libc::POLLIN != 0 {
-                        // 有数据可读 - 先读取数据
-                        let mut buf = vec![0u8; 65536];
-                        let mut iov = [IoSliceMut::new(&mut buf)];
-                        let mut cmsg_buf = nix::cmsg_space!([RawFd; 64]);
+                if wake_read.is_some() && pfds[1].revents & libc::POLLIN != 0 {
+                    drain_wake_pipe(wake_read.unwrap());
+                }
 
-                        // MSG_CMSG_CLOEXEC：收到的 fd 内核直接打上 close-on-exec，
-                        // 否则 exec 出去的子进程会继承一堆别人给的 fd（显存/shm 被钉住）
-                        let read_result = recvmsg::<UnixAddr>(
-                            fd,
-                            &mut iov,
-                            Some(&mut cmsg_buf),
-                            MsgFlags::MSG_CMSG_CLOEXEC,
-                        );
+                let pfd = &mut pfds[0];
 
-                        match read_result {
-                            Ok(msg) => {
-                                let n = msg.bytes;
-                                let mut fds = Vec::new();
-                                for cmsg in msg.cmsgs() {
-                                    if let ControlMessageOwned::ScmRights(received_fds) = cmsg {
-                                        fds.extend(received_fds);
-                                    }
-                                }
+                if wants_write && pfd.revents & libc::POLLOUT != 0 {
+                    write_blocked.store(false, Ordering::Release);
+                    emit_event(&channel, &callback, "drain", None, Vec::new());
+                }
 
-                                // 消耗回调并调用
-                                let callback_clone = callback.clone();
-                                channel.send(move |mut cx| {
-                                    let this = cx.undefined();
-                                    let func = {
-                                        let lock = callback_clone.lock().unwrap();
-                                        lock.as_ref().map(|cb| cb.to_inner(&mut cx))
-                                    };
-                                    if let Some(func) = func {
-                                        let event = cx.string("data");
+                if wants_read && pfd.revents & libc::POLLIN != 0 {
+                    // 有数据可读 - 先读取数据
+                    let mut buf = vec![0u8; 65536];
+                    let mut iov = [IoSliceMut::new(&mut buf)];
+                    let mut cmsg_buf = nix::cmsg_space!([RawFd; 64]);
 
-                                        let data = if n > 0 {
-                                            let mut result = JsBuffer::new(&mut cx, n)?;
-                                            let slice = result.as_mut_slice(&mut cx);
-                                            slice.copy_from_slice(&buf[..n]);
-                                            result.as_value(&mut cx)
-                                        } else {
-                                            cx.null().upcast()
-                                        };
+                    // MSG_CMSG_CLOEXEC：收到的 fd 内核直接打上 close-on-exec，
+                    // 否则 exec 出去的子进程会继承一堆别人给的 fd（显存/shm 被钉住）
+                    let read_result = recvmsg::<UnixAddr>(
+                        fd,
+                        &mut iov,
+                        Some(&mut cmsg_buf),
+                        MsgFlags::MSG_CMSG_CLOEXEC,
+                    );
 
-                                        let fds_array = JsArray::new(&mut cx, fds.len());
-                                        for (i, fd) in fds.iter().enumerate() {
-                                            let fd_js = cx.number(*fd as f64);
-                                            fds_array.set(&mut cx, i as u32, fd_js)?;
-                                        }
-
-                                        func.call(
-                                            &mut cx,
-                                            this,
-                                            [event.upcast(), data, fds_array.upcast()],
-                                        )?;
-                                    }
-                                    Ok(())
-                                });
-                            }
-                            Err(_) => {
-                                // 读取失败，可能是连接关闭
-                                let callback_clone = callback.clone();
-                                channel.send(move |mut cx| {
-                                    let this = cx.undefined();
-                                    let func = {
-                                        let lock = callback_clone.lock().unwrap();
-                                        lock.as_ref().map(|cb| cb.to_inner(&mut cx))
-                                    };
-                                    if let Some(func) = func {
-                                        let event = cx.string("end");
-                                        func.call(&mut cx, this, [event.upcast()])?;
-                                    }
-                                    Ok(())
-                                });
+                    match read_result {
+                        Ok(msg) => {
+                            let n = msg.bytes;
+                            if n == 0 {
+                                // 真正的 EOF
+                                emit_event(&channel, &callback, "end", None, Vec::new());
                                 break;
                             }
+
+                            let mut fds = Vec::new();
+                            for cmsg in msg.cmsgs() {
+                                if let ControlMessageOwned::ScmRights(received_fds) = cmsg {
+                                    fds.extend(received_fds);
+                                }
+                            }
+
+                            emit_event(&channel, &callback, "data", Some(buf[..n].to_vec()), fds);
+                        }
+                        Err(Errno::EAGAIN) => {
+                            // 非阻塞下 poll 说可读也可能已被别的读取者取走，继续等
+                        }
+                        Err(_) => {
+                            // 读取失败，可能是连接关闭
+                            emit_event(&channel, &callback, "end", None, Vec::new());
+                            break;
                         }
                     }
+                }
 
-                    if pfd.revents & (libc::POLLHUP | libc::POLLERR) != 0 {
-                        let callback_clone = callback.clone();
-                        channel.send(move |mut cx| {
-                            let this = cx.undefined();
-                            let func = {
-                                let lock = callback_clone.lock().unwrap();
-                                lock.as_ref().map(|cb| cb.to_inner(&mut cx))
-                            };
-                            if let Some(func) = func {
-                                let event = cx.string("end");
-                                func.call(&mut cx, this, [event.upcast()])?;
-                            }
-                            Ok(())
-                        });
+                if pfd.revents & (libc::POLLHUP | libc::POLLERR) != 0 {
+                    // 对端关闭但仍有缓冲数据时，先让下一轮把数据读完
+                    let has_more_data = wants_read && pfd.revents & libc::POLLIN != 0;
+                    if !has_more_data {
+                        emit_event(&channel, &callback, "end", None, Vec::new());
                         break;
                     }
                 }
@@ -254,12 +276,99 @@ impl USocketWrap {
 
     pub fn close(&self) {
         self.stop_flag.store(true, Ordering::Relaxed);
+        self.write_blocked.store(false, Ordering::Release);
         if let Some(handle) = self.thread_handle.borrow_mut().take() {
             let _ = handle.join();
+        }
+        if let Some((read_fd, write_fd)) = self.wake_pipe.borrow_mut().take() {
+            unsafe {
+                libc::close(read_fd);
+                libc::close(write_fd);
+            }
         }
         *self.stream.borrow_mut() = None;
         *self.fd.borrow_mut() = None;
     }
+}
+
+impl Drop for USocketWrap {
+    fn drop(&mut self) {
+        if let Some((read_fd, write_fd)) = self.wake_pipe.borrow_mut().take() {
+            unsafe {
+                libc::close(read_fd);
+                libc::close(write_fd);
+            }
+        }
+    }
+}
+
+// 唤醒用的 pipe，两端都设为非阻塞且 close-on-exec
+fn make_wake_pipe() -> Option<(RawFd, RawFd)> {
+    let mut fds = [0 as libc::c_int; 2];
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    for fd in fds {
+        unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFL);
+            libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+            let fd_flags = libc::fcntl(fd, libc::F_GETFD);
+            libc::fcntl(fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC);
+        }
+    }
+    Some((fds[0], fds[1]))
+}
+
+fn drain_wake_pipe(fd: RawFd) {
+    let mut buf = [0u8; 64];
+    loop {
+        let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+        if n <= 0 {
+            break;
+        }
+    }
+}
+
+// 向 JS 投递 socket 事件（data / end / drain）
+fn emit_event(
+    channel: &Channel,
+    callback: &Arc<Mutex<Option<Root<JsFunction>>>>,
+    event_name: &'static str,
+    data: Option<Vec<u8>>,
+    fds: Vec<RawFd>,
+) {
+    let callback = callback.clone();
+    channel.send(move |mut cx| {
+        let this = cx.undefined();
+        let func = {
+            let lock = callback.lock().unwrap();
+            lock.as_ref().map(|cb| cb.to_inner(&mut cx))
+        };
+        if let Some(func) = func {
+            let event = cx.string(event_name);
+
+            let data_val = if let Some(data) = data {
+                let mut result = JsBuffer::new(&mut cx, data.len())?;
+                result.as_mut_slice(&mut cx).copy_from_slice(&data);
+                result.as_value(&mut cx)
+            } else {
+                cx.null().upcast()
+            };
+
+            let fds_array = JsArray::new(&mut cx, fds.len());
+            for (i, fd) in fds.iter().enumerate() {
+                let fd_js = cx.number(*fd as f64);
+                fds_array.set(&mut cx, i as u32, fd_js)?;
+            }
+
+            func.call(
+                &mut cx,
+                this,
+                [event.upcast(), data_val, fds_array.upcast()],
+            )?;
+        }
+        Ok(())
+    });
 }
 
 // UServerWrap - 服务器 socket 包装器

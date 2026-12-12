@@ -610,6 +610,190 @@ describe("Unix Socket Module", () => {
 		});
 	});
 
+	describe("Backpressure", () => {
+		const waitUntil = async (fn: () => boolean, timeout = 10000) => {
+			const start = Date.now();
+			while (!fn()) {
+				if (Date.now() - start > timeout) {
+					throw new Error("waitUntil timeout");
+				}
+				await wait(10);
+			}
+		};
+
+		it("should not block the event loop and finish large write after peer reads", async () => {
+			const socketPath = path.join(testSocketDir, "backpressure-large");
+			cleanup(socketPath);
+
+			const server = new UServer();
+			server.listen(socketPath);
+
+			const serverSocketPromise = waitForConnection(server);
+			const client = new USocket(socketPath);
+			const serverSocket = await serverSocketPromise;
+
+			// 8MB 远超内核 socket 缓冲；对端暂时不读，确保写端遇到 EAGAIN
+			const largeData = Buffer.alloc(8 * 1024 * 1024);
+			for (let i = 0; i < largeData.length; i++) {
+				largeData[i] = i % 251;
+			}
+
+			let writeFinished = false;
+			const startedAt = Date.now();
+			const writeDone = new Promise<void>((resolve, reject) => {
+				client.write(largeData, (err) => {
+					writeFinished = true;
+					if (err) reject(err);
+					else resolve();
+				});
+			});
+			const writeCallElapsed = Date.now() - startedAt;
+
+			// 写调用必须立即返回，不能阻塞在主线程里
+			expect(writeCallElapsed).toBeLessThan(1000);
+
+			await wait(150);
+			expect(writeFinished).toBe(false);
+
+			let receivedLength = 0;
+			const chunks: Buffer[] = [];
+			serverSocket.on("data", (data: Buffer) => {
+				chunks.push(data);
+				receivedLength += data.length;
+			});
+
+			await waitUntil(() => receivedLength >= largeData.length);
+			await writeDone;
+
+			const received = Buffer.concat(chunks);
+			expect(received.length).toBe(largeData.length);
+			expect(received.equals(largeData)).toBe(true);
+
+			client.destroy();
+			serverSocket.destroy();
+			server.close();
+		});
+
+		it("should flush buffered writes before shutdown on end", async () => {
+			const socketPath = path.join(testSocketDir, "backpressure-end");
+			cleanup(socketPath);
+
+			const server = new UServer();
+			server.listen(socketPath);
+
+			const serverSocketPromise = waitForConnection(server);
+			const client = new USocket(socketPath);
+			const serverSocket = await serverSocketPromise;
+
+			const largeData = Buffer.alloc(4 * 1024 * 1024, 0x3c);
+			client.write(largeData);
+			client.end();
+
+			// 对端一开始不读，写端会有未完成的缓冲
+			await wait(100);
+
+			let receivedLength = 0;
+			const chunks: Buffer[] = [];
+			serverSocket.on("data", (data: Buffer) => {
+				chunks.push(data);
+				receivedLength += data.length;
+			});
+
+			await waitUntil(() => receivedLength >= largeData.length);
+			expect(Buffer.concat(chunks).equals(largeData)).toBe(true);
+
+			client.destroy();
+			serverSocket.destroy();
+			server.close();
+		});
+
+		it("should yield to the event loop while writing to a fast reader", async () => {
+			const socketPath = path.join(testSocketDir, "backpressure-yield");
+			cleanup(socketPath);
+
+			const server = new UServer();
+			server.listen(socketPath);
+
+			const serverSocketPromise = waitForConnection(server);
+			const client = new USocket(socketPath);
+			const serverSocket = await serverSocketPromise;
+
+			const largeData = Buffer.alloc(16 * 1024 * 1024, 0x11);
+			let receivedLength = 0;
+			serverSocket.on("data", (data: Buffer) => {
+				receivedLength += data.length;
+			});
+
+			// 对端读得很快时，写循环必须定期让出事件循环，定时器才能正常触发
+			let ticks = 0;
+			const timer = setInterval(() => {
+				ticks++;
+			}, 1);
+
+			await new Promise<void>((resolve, reject) => {
+				client.write(largeData, (err) => (err ? reject(err) : resolve()));
+			});
+			await waitUntil(() => receivedLength >= largeData.length);
+			clearInterval(timer);
+
+			expect(receivedLength).toBe(largeData.length);
+			expect(ticks).toBeGreaterThan(2);
+
+			client.destroy();
+			serverSocket.destroy();
+			server.close();
+		});
+
+		it("should not resend fds on partial write retry", async () => {			const socketPath = path.join(testSocketDir, "backpressure-fd");
+			cleanup(socketPath);
+
+			const server = new UServer();
+			server.listen(socketPath);
+
+			const serverSocketPromise = waitForConnection(server);
+			const client = new USocket(socketPath);
+			const serverSocket = await serverSocketPromise;
+
+			const payloadPath = path.join(testSocketDir, "partial-fd-payload");
+			fs.writeFileSync(payloadPath, "partial-fd");
+			const sendFd = fs.openSync(payloadPath, "r");
+
+			const largeData = Buffer.alloc(8 * 1024 * 1024, 0x5a);
+			let writeFinished = false;
+			const writeDone = new Promise<void>((resolve, reject) => {
+				client.write({ data: largeData, fds: [sendFd] }, (err) => {
+					writeFinished = true;
+					if (err) reject(err);
+					else resolve();
+				});
+			});
+			fs.closeSync(sendFd);
+
+			await wait(150);
+			expect(writeFinished).toBe(false);
+
+			let received = 0;
+			let receivedFdCount = 0;
+			serverSocket.on("data", (data: Buffer, fds: number[]) => {
+				received += data.length;
+				receivedFdCount += fds.length;
+				for (const fd of fds) {
+					fs.closeSync(fd);
+				}
+			});
+
+			await waitUntil(() => received >= largeData.length);
+			await writeDone;
+
+			// SCM_RIGHTS 只随第一条消息发送，部分写重试不能重复携带
+			expect(receivedFdCount).toBe(1);
+
+			client.destroy();
+			serverSocket.destroy();
+			server.close();
+		});
+	});
+
 	describe("Events", () => {
 		it("should emit close event", () => {
 			const socketPath = path.join(testSocketDir, "event-close");
