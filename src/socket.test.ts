@@ -913,6 +913,139 @@ describe("Unix Socket Module", () => {
 			server.close();
 		});
 	});
+	describe("Disconnect lifecycle", () => {
+		const waitUntil = async (fn: () => boolean, timeout = 3000) => {
+			const start = Date.now();
+			while (!fn()) {
+				if (Date.now() - start > timeout) {
+					throw new Error("waitUntil timeout");
+				}
+				await wait(10);
+			}
+		};
+
+		it("should emit error or close when writing after peer destroyed", async () => {
+			const socketPath = path.join(testSocketDir, "disconnect-write-after-peer-close");
+			cleanup(socketPath);
+
+			const server = new UServer();
+			server.listen(socketPath);
+
+			const serverSocketPromise = waitForConnection(server);
+			const client = new USocket(socketPath);
+			const serverSocket = await serverSocketPromise;
+
+			const gotData = new Promise<void>((resolve) => {
+				serverSocket.once("data", () => resolve());
+			});
+			client.write(Buffer.from("hello"));
+			await gotData;
+
+			const events: string[] = [];
+			serverSocket.on("error", () => events.push("error"));
+			serverSocket.on("close", () => events.push("close"));
+			serverSocket.on("end", () => events.push("end"));
+
+			client.destroy();
+			const writeDone = new Promise<Error | null | undefined>((resolve) => {
+				serverSocket.write(Buffer.from("after close"), (err) => resolve(err));
+			});
+			const writeErr = await Promise.race([
+				writeDone,
+				wait(1000).then(() => {
+					throw new Error("write callback timeout");
+				}),
+			]);
+
+			await waitUntil(
+				() => events.includes("error") || events.includes("close"),
+				1000,
+			);
+			expect(writeErr).toBeTruthy();
+			expect(events.includes("error") || events.includes("close")).toBe(true);
+			expect(serverSocket.destroyed).toBe(true);
+			expect((serverSocket as any)._wrap).toBeNull();
+
+			serverSocket.destroy();
+			server.close();
+		});
+
+		it("should still emit end and close when peer EOF meets pending write", async () => {
+			const socketPath = path.join(testSocketDir, "disconnect-eof-pending-write");
+			cleanup(socketPath);
+
+			const server = new UServer();
+			server.listen(socketPath);
+
+			const serverSocketPromise = waitForConnection(server);
+			const client = new USocket(socketPath);
+			const serverSocket = await serverSocketPromise;
+			serverSocket.on("data", () => {});
+
+			const events: string[] = [];
+			serverSocket.on("end", () => events.push("end"));
+			serverSocket.on("error", () => events.push("error"));
+			serverSocket.on("close", () => events.push("close"));
+
+			const largeData = Buffer.alloc(8 * 1024 * 1024, 0x42);
+			const writeErrPromise = new Promise<Error | null | undefined>(
+				(resolve) => {
+					serverSocket.write(largeData, (err) => resolve(err));
+				},
+			);
+
+			// 客户端不读，让服务端写进入 EAGAIN，留下未完成的写
+			await wait(100);
+			client.destroy();
+
+			await waitUntil(() => events.includes("end") && events.includes("close"));
+			const writeErr = await writeErrPromise;
+
+			expect(events.indexOf("end")).toBeLessThan(events.indexOf("close"));
+			expect(events).toContain("end");
+			expect(events).toContain("close");
+			expect(writeErr).toBeTruthy();
+			expect(serverSocket.destroyed).toBe(true);
+
+			serverSocket.destroy();
+			server.close();
+		});
+
+		it("should honor allowHalfOpen true on peer EOF", async () => {
+			const socketPath = path.join(testSocketDir, "disconnect-half-open");
+			cleanup(socketPath);
+
+			const server = new UServer();
+			server.listen(socketPath);
+
+			const serverSocketPromise = waitForConnection(server);
+			const client = new USocket({ path: socketPath, allowHalfOpen: true });
+			const serverSocket = await serverSocketPromise;
+			serverSocket.on("data", () => {});
+
+			const events: string[] = [];
+			client.on("data", () => {});
+			client.on("end", () => events.push("end"));
+			client.on("close", () => events.push("close"));
+			client.on("error", () => events.push("error"));
+
+			// 对端先关闭写端，客户端处于半开状态：应收到 end，但还不能 close
+			serverSocket.end();
+			await waitUntil(() => events.includes("end"));
+			await wait(50);
+			expect(events).not.toContain("close");
+
+			// 客户端也结束写端后连接才彻底关闭
+			client.end();
+			await waitUntil(() => events.includes("close"));
+			expect(events).toContain("end");
+			expect(events).toContain("close");
+
+			serverSocket.destroy();
+			server.close();
+		});
+	});
+
 	describe("other test", () => {
 		it("case1", async () => {
 			const socketPath = path.join(testSocketDir, "other-case1");

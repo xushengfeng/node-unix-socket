@@ -99,21 +99,17 @@ export class USocket extends Duplex {
 	fd?: number;
 	pid?: number;
 	private _wrap: any = null;
-	private _shutdownCalled: boolean = false;
 	private _endReceived: boolean = false;
 	private _pendingWrite: PendingWrite | null = null;
 	private _flushScheduled: boolean = false;
 	private _fds: number[] = [];
 
 	constructor(opts?: USocketOptions | string) {
-		super({ writableObjectMode: true });
+		const options = typeof opts === "string" ? { path: opts } : opts;
+		super({ writableObjectMode: true, allowHalfOpen: options?.allowHalfOpen ?? false });
 
-		if (typeof opts === "string") {
-			opts = { path: opts };
-		}
-
-		if (opts?.fd || opts?.path) {
-			this.connect(opts);
+		if (options?.fd || options?.path) {
+			this.connect(options);
 		}
 	}
 
@@ -151,6 +147,14 @@ export class USocket extends Duplex {
 		cb?: (error: Error | null | undefined) => void,
 	): boolean;
 	write(chunk: any, encoding?: any, cb?: any): boolean {
+		if (!this._wrap) {
+			const callback = typeof encoding === "function" ? encoding : cb;
+			if (typeof callback === "function") {
+				const err = new Error("USocket not connected");
+				process.nextTick(() => callback(err));
+				return false;
+			}
+		}
 		return super.write(chunk, encoding, cb);
 	}
 
@@ -169,7 +173,6 @@ export class USocket extends Duplex {
 
 		// 创建 wrap - 注意：native.USocketWrap 是一个函数，不是构造函数
 		this._wrap = native.USocketWrap() as NativeUSocketWrap;
-		this._shutdownCalled = false;
 		this._endReceived = false;
 		this._pendingWrite = null;
 		this._flushScheduled = false;
@@ -216,8 +219,10 @@ export class USocket extends Duplex {
 	}
 
 	private _wrapEvent(event: string, data?: any, fds?: number[]): void {
+		if (!this._wrap) return;
+
 		// 立即重新设置回调以支持多次触发
-		if (this._wrap && event !== "end" && event !== "error") {
+		if (event !== "end" && event !== "error") {
 			try {
 				native.USocketWrap_set_callback(this._wrap, this._wrapEvent.bind(this));
 			} catch (e) {
@@ -235,15 +240,7 @@ export class USocket extends Duplex {
 				// 触发 data 事件
 				this.emit("data", data, fds || []);
 			} else if (!data || (Buffer.isBuffer(data) && data.length === 0)) {
-				if (!this._endReceived) {
-					// 连接关闭
-					this._endReceived = true;
-					if (this._wrap) {
-						native.USocketWrap_pause(this._wrap);
-					}
-					this.push(null);
-					this._maybeClose();
-				}
+				this._handlePeerEnd();
 			}
 		}
 
@@ -252,28 +249,39 @@ export class USocket extends Duplex {
 		}
 
 		if (event === "end") {
-			this._failPendingWrite(
-				new Error("USocket closed before write completed"),
-			);
-			// 连接关闭
-			if (!this._endReceived) {
-				this._endReceived = true;
-				if (this._wrap) {
-					native.USocketWrap_pause(this._wrap);
-				}
-				this.push(null);
-				this._maybeClose();
-			}
+			this._handlePeerEnd();
 		}
 
 		if (event === "error") {
-			this._failPendingWrite(data);
-			this.emit("error", data);
+			const err = data instanceof Error ? data : new Error(String(data ?? "USocket error"));
+			this._failPendingWrite(err);
+			this.destroy(err);
 		}
 	}
 
-	_read(size: number): void {
+	/** 对端 EOF：先让 readable 侧正常发 end，再让未完成的写失败，避免吞掉生命周期事件 */
+	private _handlePeerEnd(): void {
+		if (this._endReceived || this.destroyed) return;
+		this._endReceived = true;
 		if (this._wrap) {
+			try {
+				native.USocketWrap_pause(this._wrap);
+			} catch {
+				// wrap 可能已经关闭
+			}
+		}
+		this.push(null);
+		// push(null) 在非 flowing 模式下不会立即 emit end，这里恢复流动确保上层总能收到
+		this.resume();
+		// 放到下一轮事件循环，确保 end 先于写失败触发的 error/close
+		setImmediate(() => {
+			if (this.destroyed) return;
+			this._failPendingWrite(new Error("USocket closed before write completed"));
+		});
+	}
+
+	_read(size: number): void {
+		if (this._wrap && !this._endReceived) {
 			native.USocketWrap_resume(this._wrap);
 		}
 		// Duplex 要求返回 void，但我们不需要做任何事
@@ -410,56 +418,38 @@ export class USocket extends Duplex {
 		return { data, fds };
 	}
 
-	end(
-		data?: string | Buffer | (() => void),
-		encoding?: BufferEncoding | (() => void),
-		callback?: () => void,
-	): this {
-		// 处理不同的参数重载
-		if (typeof data === "function") {
-			callback = data;
-			data = undefined;
-			encoding = undefined;
-		} else if (typeof encoding === "function") {
-			callback = encoding;
-			encoding = undefined;
-		}
-
-		super.end(data as any, encoding as any, callback as any);
-		if (this._wrap) {
-			this._shutdownCalled = true;
-			const wrap = this._wrap;
-			const shutdown = () => {
-				// wrap 可能在等待期间已被销毁
-				if (this._wrap !== wrap) return;
-				native.USocketWrap_shutdown(wrap);
-				this.read(0);
-				this._maybeClose();
-			};
-			// 还有缓存的写时要等写完再 shutdown，否则用户态待写数据会丢
-			if (this.writableFinished) {
-				shutdown();
-			} else {
-				this.once("finish", shutdown);
-			}
-		}
-		return this;
-	}
-
-	destroy(): this {
-		if (!this._wrap) return this;
-		this._failPendingWrite(new Error("USocket destroyed before write completed"));
-		native.USocketWrap_close(this._wrap);
-		this._wrap = null;
-		return this;
-	}
-
-	private _maybeClose(): void {
-		if (!this._wrap || !this._shutdownCalled || !this._endReceived) {
+	// 本地写完（end）后关闭原生写端；等可读侧结束后由 Duplex 自动销毁并 emit close
+	_final(callback: (err?: Error | null) => void): void {
+		const wrap = this._wrap;
+		if (!wrap) {
+			callback();
 			return;
 		}
-		this.destroy();
-		this.emit("close");
+		try {
+			native.USocketWrap_shutdown(wrap);
+			this.read(0);
+			callback();
+		} catch (e) {
+			callback(e instanceof Error ? e : new Error(String(e)));
+		}
+	}
+
+	// 销毁时关闭原生 wrap/fd，并把错误交给 Duplex 统一 emit error/close
+	_destroy(err: Error | null, callback: (err?: Error | null) => void): void {
+		const wrap = this._wrap;
+		this._wrap = null;
+		let destroyErr = err;
+		if (wrap) {
+			try {
+				native.USocketWrap_close(wrap);
+			} catch (e) {
+				destroyErr ??= e instanceof Error ? e : new Error(String(e));
+			}
+		}
+		this._failPendingWrite(
+			destroyErr ?? new Error("USocket destroyed before write completed"),
+		);
+		callback(destroyErr);
 	}
 }
 
